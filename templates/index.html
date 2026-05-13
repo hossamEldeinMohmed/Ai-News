@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>أخبار الذكاء الاصطناعي</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<!-- Header -->
+<header>
+  <div class="header-content">
+    <h1>أخبار الذكاء الاصطناعي</h1>
+    <div class="stats-bar" id="statsBar">جاري التحميل...</div>
+  </div>
+</header>
+
+<!-- Filters -->
+<div class="filters-section">
+  <div class="filters">
+
+    <div class="filter-group">
+      <label>بحث</label>
+      <input type="text" id="search" placeholder="ابحث في الأخبار..." oninput="debounceSearch()">
+    </div>
+
+    <div class="filter-group">
+      <label>المصدر</label>
+      <select id="source" onchange="loadNews()">
+        <option value="">الكل</option>
+        <option value="twitter">Twitter/X</option>
+        <option value="hackernews">HackerNews</option>
+        <option value="rss">RSS Feeds</option>
+        <option value="linkedin">LinkedIn</option>
+        <option value="web">Web</option>
+      </select>
+    </div>
+
+    <div class="filter-group">
+      <label>التصنيف</label>
+      <select id="category" onchange="loadNews()">
+        <option value="">الكل</option>
+        <option value="model">نماذج</option>
+        <option value="company">شركات</option>
+        <option value="product">منتجات</option>
+        <option value="general">عام</option>
+      </select>
+    </div>
+
+    <div class="filter-group">
+      <label>من</label>
+      <input type="date" id="dateFrom" onchange="loadNews()">
+    </div>
+
+    <div class="filter-group">
+      <label>إلى</label>
+      <input type="date" id="dateTo" onchange="loadNews()">
+    </div>
+
+    <button class="reset-btn" onclick="resetFilters()">إعادة تعيين</button>
+  </div>
+</div>
+
+<!-- Results -->
+<main>
+  <div class="results-header">
+    <span id="resultsCount">...</span>
+    <div class="view-toggle">
+      <button onclick="setView('grid')" id="btnGrid" class="active">شبكة</button>
+      <button onclick="setView('list')" id="btnList">قائمة</button>
+    </div>
+  </div>
+
+  <div id="newsGrid" class="news-grid"></div>
+
+  <div class="pagination" id="pagination"></div>
+</main>
+
+<!-- Modal -->
+<div id="modal" class="modal" onclick="closeModal(event)">
+  <div class="modal-content">
+    <button class="modal-close" onclick="closeModal()">X</button>
+    <div id="modalBody"></div>
+  </div>
+</div>
+
+<script>
+  let currentPage = 1;
+  let currentView = 'grid';
+  let searchTimer = null;
+
+  const sourceLabels = { twitter: 'Twitter/X', hackernews: 'HackerNews', rss: 'RSS Feeds', linkedin: 'LinkedIn', web: 'Web' };
+  const categoryColors = {
+    model: '#6366f1',
+    company: '#10b981',
+    product: '#f59e0b',
+    general: '#6b7280'
+  };
+  const categoryLabels = {
+    model: 'نموذج',
+    company: 'شركة',
+    product: 'منتج',
+    general: 'عام'
+  };
+
+  // ─── Load Stats ─────────────────────────────────────────────────────────────
+  async function loadStats() {
+    const res = await fetch('/api/stats');
+    const data = await res.json();
+
+    const sourceStr = data.by_source
+      .map(s => `${sourceLabels[s.source] || s.source}: ${s.count}`)
+      .join('  |  ');
+
+    document.getElementById('statsBar').innerHTML =
+      `اجمالي الاخبار: <strong>${data.total}</strong> &nbsp;|&nbsp; ` +
+      `اليوم: <strong>${data.today}</strong> &nbsp;|&nbsp; ` +
+      `${sourceStr} &nbsp;|&nbsp; ` +
+      `آخر تحديث: <strong>${formatDate(data.last_collected)}</strong>`;
+  }
+
+  // ─── Load News ───────────────────────────────────────────────────────────────
+  async function loadNews(page = 1) {
+    currentPage = page;
+    const params = new URLSearchParams();
+
+    const source   = document.getElementById('source').value;
+    const category = document.getElementById('category').value;
+    const dateFrom = document.getElementById('dateFrom').value;
+    const dateTo   = document.getElementById('dateTo').value;
+    const search   = document.getElementById('search').value;
+
+    if (source)   params.append('source', source);
+    if (category) params.append('category', category);
+    if (dateFrom) params.append('date_from', dateFrom);
+    if (dateTo)   params.append('date_to', dateTo);
+    if (search)   params.append('search', search);
+    params.append('page', page);
+    params.append('limit', 20);
+
+    const res  = await fetch(`/api/news?${params}`);
+    const data = await res.json();
+
+    document.getElementById('resultsCount').textContent =
+      `${data.total} خبر — صفحة ${data.page} من ${data.pages}`;
+
+    renderNews(data.data);
+    renderPagination(data.page, data.pages);
+  }
+
+  // ─── Render News ─────────────────────────────────────────────────────────────
+  function renderNews(items) {
+    const grid = document.getElementById('newsGrid');
+    if (!items.length) {
+      grid.innerHTML = '<div class="empty">لا توجد اخبار بهذه الفلاتر</div>';
+      return;
+    }
+
+    grid.className = currentView === 'grid' ? 'news-grid' : 'news-list';
+    grid.innerHTML = items.map(item => `
+      <div class="news-card" onclick="openModal(${item.id})">
+        <div class="card-header">
+          <span class="source-badge">${sourceLabels[item.source] || item.source}</span>
+          <span class="category-badge" style="background:${categoryColors[item.category] || '#6b7280'}">
+            ${categoryLabels[item.category] || item.category}
+          </span>
+        </div>
+        <h3 class="card-title">${escapeHtml(item.title)}</h3>
+        <p class="card-summary">${escapeHtml((item.summary || '').slice(0, 150))}${(item.summary || '').length > 150 ? '...' : ''}</p>
+        <div class="card-footer">
+          <span class="card-date">${formatDate(item.collected_at)}</span>
+          ${item.url ? `<a href="${escapeHtml(item.url)}" target="_blank" onclick="event.stopPropagation()">المصدر</a>` : ''}
+        </div>
+      </div>
+    `).join('');
+  }
+
+  // ─── Pagination ──────────────────────────────────────────────────────────────
+  function renderPagination(current, total) {
+    const pag = document.getElementById('pagination');
+    if (total <= 1) { pag.innerHTML = ''; return; }
+
+    let html = '';
+    if (current > 1) html += `<button onclick="loadNews(${current - 1})">السابق</button>`;
+
+    for (let i = Math.max(1, current - 2); i <= Math.min(total, current + 2); i++) {
+      html += `<button onclick="loadNews(${i})" class="${i === current ? 'active' : ''}">${i}</button>`;
+    }
+
+    if (current < total) html += `<button onclick="loadNews(${current + 1})">التالي</button>`;
+    pag.innerHTML = html;
+  }
+
+  // ─── Modal ───────────────────────────────────────────────────────────────────
+  async function openModal(id) {
+    const res  = await fetch(`/api/news/${id}`);
+    const item = await res.json();
+
+    document.getElementById('modalBody').innerHTML = `
+      <div class="modal-badges">
+        <span class="source-badge">${sourceLabels[item.source] || item.source}</span>
+        <span class="category-badge" style="background:${categoryColors[item.category] || '#6b7280'}">
+          ${categoryLabels[item.category] || item.category}
+        </span>
+      </div>
+      <h2>${escapeHtml(item.title)}</h2>
+      <p class="modal-date">${formatDate(item.collected_at)}</p>
+      <p class="modal-summary">${escapeHtml(item.summary || 'لا يوجد ملخص')}</p>
+      ${item.url ? `<a class="modal-link" href="${escapeHtml(item.url)}" target="_blank">اقرأ المصدر الاصلي</a>` : ''}
+    `;
+    document.getElementById('modal').classList.add('open');
+  }
+
+  function closeModal(e) {
+    if (!e || e.target.id === 'modal' || e.target.classList.contains('modal-close')) {
+      document.getElementById('modal').classList.remove('open');
+    }
+  }
+
+  // ─── Helpers ─────────────────────────────────────────────────────────────────
+  function formatDate(dt) {
+    if (!dt) return '—';
+    return new Date(dt).toLocaleString('ar-EG', {
+      year: 'numeric', month: 'short', day: 'numeric',
+      hour: '2-digit', minute: '2-digit'
+    });
+  }
+
+  function escapeHtml(str) {
+    if (!str) return '';
+    return str
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function debounceSearch() {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => loadNews(), 400);
+  }
+
+  function resetFilters() {
+    ['source', 'category'].forEach(id => document.getElementById(id).value = '');
+    ['dateFrom', 'dateTo', 'search'].forEach(id => document.getElementById(id).value = '');
+    loadNews();
+  }
+
+  function setView(view) {
+    currentView = view;
+    document.getElementById('btnGrid').classList.toggle('active', view === 'grid');
+    document.getElementById('btnList').classList.toggle('active', view === 'list');
+    loadNews(currentPage);
+  }
+
+  // ─── Init ────────────────────────────────────────────────────────────────────
+  loadStats();
+  loadNews();
+  setInterval(loadStats, 60000);
+</script>
+
+</body>
+</html>

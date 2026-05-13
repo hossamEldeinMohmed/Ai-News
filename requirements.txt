@@ -1,0 +1,9 @@
+requests
+tavily-python
+feedparser
+python-telegram-bot
+schedule
+fastapi
+uvicorn[standard]
+jinja2
+python-multipart
