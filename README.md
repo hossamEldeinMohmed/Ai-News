@@ -9,16 +9,16 @@ The current codebase is a Python application with two runtime entry points:
 
 ## Current system scope
 
-This repository currently implements an AI news system only. It does **not** contain separate clinic, restaurant, school SaaS, or generic analytics products. The existing analytics/reporting functionality is limited to AI-news dashboard statistics, filtering, pagination, and source/category counts.
+This repository implements **AI news ingestion + Telegram distribution + read-only dashboard/API only**. There is **no** clinic management system, restaurant POS/booking stack, multi-tenant SaaS, generic BI/reporting product beyond dashboard totals/filters, or conversational LLM chatbot product—the Telegram bot is command-driven polling with fixed slash commands, not an open-ended chat assistant.
 
 ## Features
 
 - Collects AI news from:
-  - Twitter/X recent search API.
-  - Hacker News Algolia API.
-  - RSS feeds from AI-focused technology publications.
-  - Tavily web/news search.
-  - LinkedIn placeholder collector, currently disabled because free scraping is blocked.
+  - Twitter/X recent search API (`collectors/twitter.py`).
+  - Hacker News Algolia API (`collectors/hackernews.py`).
+  - RSS feeds (TechCrunch AI, VentureBeat AI, The Verge AI, MIT Technology Review AI topic, Wired AI tag — see `collectors/rss.py`).
+  - Tavily web/news search (`collectors/web.py`).
+  - LinkedIn placeholder collector returning no rows (`collectors/linkedin.py`).
 - Deduplicates collected items by URL before saving.
 - Stores news in local SQLite database `ai_news.db`.
 - Classifies items into simple categories:
@@ -111,25 +111,29 @@ Duplicate URLs are ignored with `INSERT OR IGNORE`.
 
 ### Telegram bot
 
-`bot.py` polls Telegram updates in a daemon thread and supports:
+`bot.py` starts a daemon thread that long-polls Telegram’s HTTP API with `requests` (the `python-telegram-bot` package is listed in `requirements.txt` but is **not** used by this code path).
 
-- `/start` or `/news` — send today's digest summary.
-- `/digest` — run and send the detailed daily digest.
-- `/collect` — trigger collection immediately and report today's count.
-- `/stats` — show source/category statistics for the last 24 hours.
-- `/help` — show available commands.
+Supported commands:
 
-Messages are sent with Markdown formatting and split into chunks under Telegram's message-size limit.
+- `/start` or `/news` — build and send an Arabic digest for items collected in the **rolling last 24 hours** (`database.get_today_news()`), using summaries for the “top 3” sections unless `/digest`-style deep research was run separately.
+- `/digest` — replies “in progress” to **whichever chat sent the command**, runs the same pipeline as the scheduled digest (`daily_digest.run_daily_digest`), and sends the **full digest message only** to `TELEGRAM_CHAT_ID` from `.env`. If you chat with the bot from a different Telegram account than that chat ID, you will not receive the digest body in your personal chat—only the acknowledgment line.
+- `/collect` — trigger collection immediately and reply with **today’s row count** (`DATE(collected_at) = today` semantics via `get_today_news()` length after collect — same helper as `/news`, i.e. **rolling last 24 hours**, not strictly calendar midnight-to-midnight).
+- `/stats` — source/category breakdown for items in the **rolling last 24 hours** (`get_today_news()`).
+- `/help` — list commands.
+
+Messages use Telegram Markdown (`parse_mode: Markdown`) and are split into chunks under Telegram’s size limit.
+
+**Note:** `/api/stats` “today” uses `DATE(collected_at) = DATE('now')` (calendar day in SQLite’s `now`), which can disagree with the bot’s rolling 24-hour window for the same label “today”.
 
 ### Daily digest and deep research
 
 `daily_digest.py`:
 
-- Loads news from the last 24 hours.
-- Picks the top 3 items using category priority.
-- Uses Perplexity `sonar-deep-research` for detailed Arabic research.
-- Composes an Arabic digest grouped by category.
-- Sends the digest to the configured Telegram chat.
+- Loads news via `get_today_news()` (**rolling last 24 hours** by `collected_at`).
+- Picks up to three items with `pick_top_3()` (prefers distinct categories: model → company → product → general, then fills remaining slots).
+- Calls Perplexity Chat Completions (`sonar-deep-research`) per top item for Arabic deep-research paragraphs (`deep_research`).
+- Composes an Arabic digest grouped by category plus the three detailed sections (`compose_digest`).
+- Sends the finished digest with `send_telegram()` to **`TELEGRAM_CHAT_ID` only** (not to arbitrary callers unless that ID matches their chat).
 
 ### Dashboard and API
 
@@ -184,25 +188,25 @@ TELEGRAM_CHAT_ID=your_telegram_chat_id
 
 Notes:
 
-- `APIFY_API_KEY` and `OPENAI_API_KEY` are loaded by `config.py` but are not currently used by the visible code paths.
-- `PERPLEXITY_API_KEY` is required for deep-research daily digests.
-- `TAVILY_API_KEY` is required for the web collector.
-- `TWITTER_BEARER_TOKEN` is required for the Twitter/X collector.
-- `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` are required for Telegram bot/digest delivery.
+- `APIFY_API_KEY` and `OPENAI_API_KEY` are loaded by `config.py` but are not referenced elsewhere in this repository.
+- `PERPLEXITY_API_KEY` is required for **`run_daily_digest()`** paths only (scheduled digest at 08:00 and Telegram `/digest`). `/start` and `/news` compose the digest from stored summaries/titles only—no Perplexity call.
+- `TAVILY_API_KEY` is required for `collectors/web.py` (Tavily client).
+- `TWITTER_BEARER_TOKEN` is required for `collectors/twitter.py`; without it, Twitter collection fails at runtime (errors are printed, other collectors still run).
+- `TELEGRAM_BOT_TOKEN` is required for any bot command or outbound Telegram send. `TELEGRAM_CHAT_ID` is required for scheduled digests and for the **delivered** digest body from `run_daily_digest()`; polling still starts if misconfigured but sends will fail.
+
+`config.py` sets `DB_PATH = "ai_news.db"` (relative path, project working directory matters for both `main.py` and `uvicorn`).
 
 ## Dependencies and services
 
-Python packages are listed in `requirements.txt`:
+Python packages are listed in `requirements.txt` (install with `pip install -r requirements.txt`). Highlights:
 
-- `requests`
-- `tavily-python`
-- `feedparser`
-- `python-telegram-bot`
-- `schedule`
-- `fastapi`
-- `uvicorn[standard]`
-- `jinja2`
-- `python-multipart`
+- `python-dotenv` — loads `.env` in `config.py`.
+- `requests` — HTTP client for Twitter, Hacker News, Perplexity, Telegram (including bot polling/sends).
+- `tavily-python` — Tavily client for `collectors/web.py`.
+- `feedparser` — RSS parsing.
+- `python-telegram-bot` — **declared dependency only**; current bot code uses direct Bot API HTTP calls via `requests`.
+- `schedule` — interval scheduling in `main.py`.
+- `fastapi`, `uvicorn[standard]`, `jinja2`, `python-multipart` — dashboard/API server stack (multipart unused by current handlers but commonly bundled with FastAPI file uploads).
 
 External services used by the current system:
 
@@ -251,7 +255,7 @@ Create `.env` in the project root using the template in [Required environment va
 
 ### 5. Initialize the database
 
-The database is initialized automatically when `main.py` starts. To initialize it manually:
+The SQLite file is created when `database.init_db()` runs. `main.py` does this on startup. If you run **only** the FastAPI app (`uvicorn api.app:app`), start the worker once or run manual init so `ai_news.db` exists:
 
 ```bash
 python -c "from database import init_db; init_db()"
@@ -338,7 +342,7 @@ From Python:
 python -c "from daily_digest import run_daily_digest; run_daily_digest()"
 ```
 
-### Check today's data
+### Check recent rows (rolling last 24 hours)
 
 ```bash
 python -c "from database import get_today_news; print(len(get_today_news()))"
@@ -349,14 +353,17 @@ python -c "from database import get_today_news; print(len(get_today_news()))"
 - No authentication or authorization is implemented.
 - SQLite is local-file based; concurrent/high-volume deployments may need PostgreSQL or another server database.
 - Twitter/X, Tavily, Perplexity, and Telegram calls depend on valid API keys and external API availability.
-- LinkedIn collection is disabled.
-- Category classification is simple keyword matching.
-- Digest deep research can be slow and may fail if Perplexity quota or network access is unavailable.
-- The dashboard is read-only; collection and digest actions are currently controlled through the worker and Telegram bot.
+- LinkedIn collection is a stub returning an empty list (`collectors/linkedin.py`).
+- Category classification is simple keyword matching in `collectors/twitter.py::classify_category`, reused by other collectors.
+- Digest deep research can be slow (three sequential Perplexity calls for top stories) and may return error text if Perplexity responds unexpectedly or quotas fail.
+- The dashboard is read-only; collection and digest actions are driven by `main.py` and Telegram commands.
+- **Digest routing:** outbound digest content goes to `TELEGRAM_CHAT_ID`, not necessarily the user who typed `/digest`.
+- **“Today” semantics:** `/api/stats` uses SQLite calendar “today”; bot helpers use a rolling 24-hour window—numbers may differ for the same wall-clock moment.
+- Tavily search queries in `collectors/web.py` embed fixed example years in the query strings; refresh wording periodically if relevance drops.
 
 ## Development notes
 
-- Keep `.env` and `ai_news.db` out of git.
+- `.gitignore` excludes virtualenvs, `.env`, `*.db`, caches, IDE folders, and common Python build/test artifacts—keep secrets and local SQLite files untracked.
 - Avoid committing generated caches such as `__pycache__/`.
 - When adding a new collector, return dictionaries with these fields where possible:
   - `title`
